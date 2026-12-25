@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -10,7 +12,9 @@ namespace RapidTap
     {
         // ========================= 控件字段 =========================
         private NumericUpDown numInterval = null!;
+        private ComboBox cmbIntervalUnit = null!;
         private NumericUpDown numCps = null!;
+        private Label lblCpsNote = null!;
         private ComboBox cmbButton = null!;
         private TextBox txtHotkey = null!;
         private Button btnSetHotkey = null!;
@@ -80,7 +84,16 @@ namespace RapidTap
         // timeBeginPeriod / timeEndPeriod 必须配对，用这个标志保证不会重复升降
         private bool _timerPeriodRaised;
 
-        private long _lastClickCountForCps;
+        // 当前实际生效的间隔（始终以毫秒记录，与配置文件单位一致）
+        private decimal _intervalMs = 15m;
+
+        // 实时速度采用 1 秒滑动窗口，避免 1000ms 这种慢速下每 200ms 在 0 和 5 之间来回跳
+        private readonly Stopwatch _runClock = new Stopwatch();
+        private readonly Queue<(double ElapsedSec, long ClickCount)> _cpsSamples = new Queue<(double, long)>();
+        private const double CpsWindowSeconds = 1.0;
+
+        private IntervalUnit CurrentIntervalUnit =>
+            cmbIntervalUnit.SelectedIndex == 1 ? IntervalUnit.Seconds : IntervalUnit.Milliseconds;
 
         public MainForm()
         {
@@ -203,6 +216,17 @@ namespace RapidTap
             };
             numInterval.ValueChanged += NumInterval_ValueChanged;
 
+            int unitWidth = TextRenderer.MeasureText("毫秒", this.Font).Width + SystemInformation.VerticalScrollBarWidth + 16;
+            cmbIntervalUnit = new ComboBox
+            {
+                Width = unitWidth,
+                Anchor = AnchorStyles.Left,
+                Margin = new Padding(8, 3, 0, 3),
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            cmbIntervalUnit.Items.AddRange(new object[] { "毫秒", "秒" });
+            cmbIntervalUnit.SelectedIndexChanged += CmbIntervalUnit_SelectedIndexChanged;
+
             // 间隔和速度是同一件事的两种说法，双向联动：多数人心里想的是"每秒多少下"，
             // 但精细调节时按毫秒更直观，两个都给，改哪个另一个跟着走。
             numCps = new NumericUpDown
@@ -217,6 +241,15 @@ namespace RapidTap
                 TextAlign = HorizontalAlignment.Center
             };
             numCps.ValueChanged += NumCps_ValueChanged;
+
+            lblCpsNote = new Label
+            {
+                Text = string.Empty,
+                AutoSize = true,
+                Anchor = AnchorStyles.Left,
+                Margin = new Padding(8, 0, 0, 0),
+                ForeColor = Color.Gray
+            };
 
             cmbButton = new ComboBox
             {
@@ -313,11 +346,13 @@ namespace RapidTap
             };
             chkTopMost.CheckedChanged += ChkTopMost_CheckedChanged;
 
-            grid.Controls.Add(MakeCaption("点击间隔（毫秒）"), 0, 0);
+            grid.Controls.Add(MakeCaption("点击间隔"), 0, 0);
             grid.Controls.Add(numInterval, 1, 0);
+            grid.Controls.Add(cmbIntervalUnit, 2, 0);
 
             grid.Controls.Add(MakeCaption("每秒点击次数"), 0, 1);
             grid.Controls.Add(numCps, 1, 1);
+            grid.Controls.Add(lblCpsNote, 2, 1);
 
             grid.Controls.Add(MakeCaption("鼠标按键"), 0, 2);
             grid.Controls.Add(cmbButton, 1, 2);
@@ -410,7 +445,24 @@ namespace RapidTap
         /// <summary>把读进来的设置灌进控件。期间各控件会触发 Changed 事件，正好完成到字段的同步。</summary>
         private void ApplySettingsToUi()
         {
-            numInterval.Value = ClickTiming.RoundInterval(_settings.IntervalMs);
+            decimal intervalMs = ClickTiming.RoundInterval(_settings.IntervalMs);
+            IntervalUnit unit = ClickTiming.PreferredUnitFor(intervalMs);
+
+            _syncingIntervalCps = true;
+            try
+            {
+                cmbIntervalUnit.SelectedIndex = unit == IntervalUnit.Seconds ? 1 : 0;
+                ConfigureIntervalSpinner(unit);
+                numInterval.Value = ClickTiming.FromIntervalMs(intervalMs, unit);
+                _intervalMs = intervalMs;
+                _engine.IntervalMs = intervalMs;
+                SyncCpsFromInterval(intervalMs);
+            }
+            finally
+            {
+                _syncingIntervalCps = false;
+            }
+
             cmbButton.SelectedIndex = _settings.MouseButtonIndex;
             cmbTrigger.SelectedIndex = _settings.Trigger == TriggerMode.Toggle ? 1 : 0;
             chkTopMost.Checked = _settings.TopMost;
@@ -426,7 +478,7 @@ namespace RapidTap
 
         private void CollectSettingsFromUi()
         {
-            _settings.IntervalMs = numInterval.Value;
+            _settings.IntervalMs = _intervalMs;
             _settings.MouseButtonIndex = cmbButton.SelectedIndex < 0 ? 0 : cmbButton.SelectedIndex;
             _settings.Hotkey = _hotkey;
             _settings.TopMost = chkTopMost.Checked;
@@ -437,19 +489,59 @@ namespace RapidTap
 
         // ========================= 控件事件 =========================
 
-        private void NumInterval_ValueChanged(object? sender, EventArgs e)
+        private void ConfigureIntervalSpinner(IntervalUnit unit)
         {
-            // 手打进来的小数（比如 7.5）控件只按整数显示，值本身却还留着小数位，
-            // 先归整再往下走，免得界面显示的和存进配置里的对不上。
-            decimal rounded = ClickTiming.RoundInterval(numInterval.Value);
-            if (rounded != numInterval.Value)
+            if (unit == IntervalUnit.Seconds)
             {
-                numInterval.Value = rounded;
+                numInterval.Minimum = ClickTiming.MinIntervalSeconds;
+                numInterval.Maximum = ClickTiming.MaxIntervalSeconds;
+                numInterval.Increment = ClickTiming.SecondsAdjustStep;
+            }
+            else
+            {
+                numInterval.Minimum = ClickTiming.MinIntervalMs;
+                numInterval.Maximum = ClickTiming.MaxIntervalMs;
+                numInterval.Increment = ClickTiming.AdjustStep;
+            }
+        }
+
+        private void SetCpsNote(string text)
+        {
+            if (lblCpsNote.Text == text)
+            {
                 return;
             }
 
-            _engine.IntervalMs = numInterval.Value;
+            lblCpsNote.Text = text;
+            RefitIfReady();
+        }
 
+        private void SyncCpsFromInterval(decimal intervalMs)
+        {
+            if (ClickTiming.HasIntegerCps(intervalMs))
+            {
+                decimal cps = ClickTiming.IntervalToCps(intervalMs);
+                numCps.Enabled = true;
+                numCps.Value = cps;
+                // 若禁用前 Value 已经是 1（但 Text 被清空了），仅重赋 Value 不会触发重绘，需显式写回 Text
+                numCps.Text = cps.ToString(CultureInfo.CurrentCulture);
+                SetCpsNote(string.Empty);
+            }
+            else
+            {
+                numCps.Enabled = false;
+                numCps.Text = string.Empty;
+                SetCpsNote("< 1 次/秒");
+            }
+
+            if (!_engine.IsRunning)
+            {
+                lblCps.Text = ClickTiming.FormatIdleReadout(intervalMs);
+            }
+        }
+
+        private void CmbIntervalUnit_SelectedIndexChanged(object? sender, EventArgs e)
+        {
             if (_syncingIntervalCps)
             {
                 return;
@@ -458,7 +550,48 @@ namespace RapidTap
             _syncingIntervalCps = true;
             try
             {
-                numCps.Value = ClickTiming.IntervalToCps(numInterval.Value);
+                IntervalUnit unit = CurrentIntervalUnit;
+                decimal displayVal = ClickTiming.FromIntervalMs(_intervalMs, unit);
+                decimal newIntervalMs = ClickTiming.ToIntervalMs(displayVal, unit);
+
+                // 调低 Maximum（3600000 -> 3600）会立即触发 ValueChanged，必须包在 _syncingIntervalCps 里
+                ConfigureIntervalSpinner(unit);
+                numInterval.Value = displayVal;
+                _intervalMs = newIntervalMs;
+                _engine.IntervalMs = newIntervalMs;
+                SyncCpsFromInterval(newIntervalMs);
+            }
+            finally
+            {
+                _syncingIntervalCps = false;
+            }
+        }
+
+        private void NumInterval_ValueChanged(object? sender, EventArgs e)
+        {
+            if (_syncingIntervalCps)
+            {
+                return;
+            }
+
+            IntervalUnit unit = CurrentIntervalUnit;
+            // 手打进来的小数控件只按整数显示，值本身却还留着小数位，
+            // 先归整再往下走，免得界面显示的和存进配置里的对不上。
+            decimal rounded = ClickTiming.RoundIntervalForUnit(numInterval.Value, unit);
+            if (rounded != numInterval.Value)
+            {
+                numInterval.Value = rounded;
+                return;
+            }
+
+            decimal intervalMs = ClickTiming.ToIntervalMs(rounded, unit);
+            _intervalMs = intervalMs;
+            _engine.IntervalMs = intervalMs;
+
+            _syncingIntervalCps = true;
+            try
+            {
+                SyncCpsFromInterval(intervalMs);
             }
             finally
             {
@@ -468,6 +601,11 @@ namespace RapidTap
 
         private void NumCps_ValueChanged(object? sender, EventArgs e)
         {
+            if (_syncingIntervalCps)
+            {
+                return;
+            }
+
             decimal rounded = ClickTiming.RoundCps(numCps.Value);
             if (rounded != numCps.Value)
             {
@@ -475,16 +613,20 @@ namespace RapidTap
                 return;
             }
 
-            if (_syncingIntervalCps)
-            {
-                return;
-            }
-
             _syncingIntervalCps = true;
             try
             {
-                numInterval.Value = ClickTiming.CpsToInterval(numCps.Value);
-                _engine.IntervalMs = numInterval.Value;
+                decimal intervalMs = ClickTiming.CpsToInterval(rounded);
+                if (CurrentIntervalUnit != IntervalUnit.Milliseconds)
+                {
+                    cmbIntervalUnit.SelectedIndex = 0;
+                    ConfigureIntervalSpinner(IntervalUnit.Milliseconds);
+                }
+
+                numInterval.Value = intervalMs;
+                _intervalMs = intervalMs;
+                _engine.IntervalMs = intervalMs;
+                SetCpsNote(string.Empty);
             }
             finally
             {
@@ -565,12 +707,18 @@ namespace RapidTap
                 return;
             }
 
+            double nowSec = _runClock.Elapsed.TotalSeconds;
             long current = _engine.ClickCount;
-            long delta = current - _lastClickCountForCps;
-            _lastClickCountForCps = current;
+            _cpsSamples.Enqueue((nowSec, current));
 
-            double cps = ClickTiming.ComputeCps(delta, cpsTimer.Interval / 1000.0);
-            lblCps.Text = $"速度：{cps:0} 次/秒";
+            while (_cpsSamples.Count > 2 && nowSec - _cpsSamples.Peek().ElapsedSec > CpsWindowSeconds)
+            {
+                _cpsSamples.Dequeue();
+            }
+
+            var oldest = _cpsSamples.Peek();
+            double cps = ClickTiming.ComputeCps(current - oldest.ClickCount, nowSec - oldest.ElapsedSec);
+            lblCps.Text = ClickTiming.FormatRunningReadout(_engine.IntervalMs, cps, current);
         }
 
         // ========================= 连点控制 =========================
@@ -582,7 +730,9 @@ namespace RapidTap
                 return;
             }
 
-            _lastClickCountForCps = 0;
+            _cpsSamples.Clear();
+            _runClock.Restart();
+            _cpsSamples.Enqueue((0.0, 0));
 
             // 只在真正连点期间把系统时钟精度拉到 1ms。
             // 常驻开启会让整机的定时器中断一直维持在高频率，笔记本上是实打实的续航损耗。
@@ -591,6 +741,7 @@ namespace RapidTap
             _engine.Start();
 
             SetStatus("状态：连点中", Color.OrangeRed);
+            lblCps.Text = ClickTiming.FormatIdleReadout(_intervalMs);
         }
 
         private void StopClicking()
@@ -598,8 +749,11 @@ namespace RapidTap
             _engine.Stop();
             LowerTimerPeriod();
 
+            _runClock.Stop();
+            _cpsSamples.Clear();
+
             SetStatus("状态：就绪", Color.SeaGreen);
-            lblCps.Text = "速度：0 次/秒";
+            lblCps.Text = ClickTiming.FormatIdleReadout(_intervalMs);
         }
 
         private void ToggleClicking()
@@ -1109,6 +1263,12 @@ namespace RapidTap
             _currentDpi = GetDpiForWindowSafe();
 
             UpdateHintText();
+
+            // WinForms 在首次创建句柄时可能用 Value 重新填充 Text，这里再清一次避免慢速下残留“1”
+            if (!ClickTiming.HasIntegerCps(_intervalMs))
+            {
+                numCps.Text = string.Empty;
+            }
 
             // 此时窗口已按内容 + 当前 DPI 完成自适应，尺寸是最终值，可以据此摆位置
             CenterOnActiveScreen();

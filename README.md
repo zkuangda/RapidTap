@@ -1,25 +1,25 @@
 # RapidTap
 
-一个轻量、免安装的 Windows 鼠标连点器（自动点击器），纯 C# WinForms 编写，**单文件 72 KB**，开箱即用。
+一个轻量、免安装的 Windows 鼠标连点器（自动点击器），纯 C# WinForms 编写，**单文件 76 KB**，开箱即用。
 
 [![CI](https://github.com/zkuangda/RapidTap/actions/workflows/ci.yml/badge.svg)](https://github.com/zkuangda/RapidTap/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/zkuangda/RapidTap)](https://github.com/zkuangda/RapidTap/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/zkuangda/RapidTap/total)](https://github.com/zkuangda/RapidTap/releases)
-[![Size](https://img.shields.io/badge/exe-72%20KB-success)](https://github.com/zkuangda/RapidTap/releases/latest)
+[![Size](https://img.shields.io/badge/exe-76%20KB-success)](https://github.com/zkuangda/RapidTap/releases/latest)
 [![License](https://img.shields.io/github/license/zkuangda/RapidTap)](LICENSE)
 
 ## 功能特性
 
 - **两种触发方式**：按住热键连点松开即停，或按一下开始、再按一下停止
 - **热键可自定义**：支持几乎任意按键，也支持 `Ctrl` / `Alt` / `Shift` 组合键
-- **点击间隔可调**：1ms ~ 1000ms 整数区间，上下箭头一按走 5；也可以直接填「每秒点击次数」，两个输入框双向联动
+- **点击间隔可调**：支持 `毫秒 / 秒` 单位切换，范围 1 毫秒 ~ 1 小时（3600 秒）；1 秒以内可与「每秒点击次数」双向联动，超过 1 秒时状态栏改为显示累计点击次数
 - **点击位置可锁定**：跟随鼠标，或拾取一个固定屏幕坐标后一直点那里
 - **三种鼠标按键**：左键 / 右键 / 中键任选
 - **设置自动保存**：关闭时写入 `%AppData%\RapidTap\settings.ini`，下次打开原样恢复
 - **实时 CPS 显示**：每 200ms 刷新一次当前每秒点击次数
 - **窗口置顶**：可选，方便在游戏或全屏应用上保持面板可见
 - **高 DPI 自适应**：声明 PerMonitorV2，125% / 150% / 175% 等系统缩放下按真实 DPI 重新排版；窗口按内容自适应尺寸，不会裁字或遮挡
-- **单文件 72 KB**：基于 Windows 自带的 .NET Framework 4.8，无需安装任何运行时，下载即用
+- **单文件 76 KB**：基于 Windows 自带的 .NET Framework 4.8，无需安装任何运行时，下载即用
 
 ## 系统要求
 
@@ -63,7 +63,7 @@ Windows 10 1903 及以上 / Windows 11 —— 这些系统**自带 .NET Framewor
 - 间隔小于 2ms 时改用 `Stopwatch` + `SpinWait` 忙等，突破 `Thread.Sleep` 的调度粒度限制；大于等于 2ms 时等待条件变量，既让出 CPU 又能被「停止」立即打断
 - 界面全部由 `TableLayoutPanel` + `AutoSize` 构成，窗口尺寸由内容实测得出；DPI 感知写在应用清单里（而非 `App.config`），因此发布产物始终是单个 exe
 
-## 为什么只有 72 KB
+## 为什么只有 76 KB
 
 v1.0.x 以 .NET 8 自包含方式发布，exe 达 **69 MB** —— 其中真正属于本项目的代码只有几十 KB，其余全是被打包进去的 .NET 运行时，光用不到的 WPF 就占了 43 MB。官方的裁剪功能对 WinForms 不可用（`NETSDK1175`）。
 
@@ -95,7 +95,7 @@ dotnet test tests/RapidTap.Tests/RapidTap.Tests.csproj
 | `ClickTiming.cs` | 间隔 / 速度换算等纯函数 |
 | `HotkeyBinding.cs` | 热键绑定的表示、显示名与序列化 |
 | `AppSettings.cs` | 设置文件的读写与解析 |
-| `tests/RapidTap.Tests/` | 单元测试（63 个），以链接源文件的方式引用上面几个不依赖窗体的类型 |
+| `tests/RapidTap.Tests/` | 单元测试（131 个），以链接源文件的方式引用上面几个不依赖窗体的类型 |
 
 打 `v*` 标签会触发 [release.yml](.github/workflows/release.yml) 自动构建、跑测试、计算 SHA256 并发布 Release。
 

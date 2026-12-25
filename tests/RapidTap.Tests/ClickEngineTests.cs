@@ -174,10 +174,62 @@ namespace RapidTap.Tests
             var engine = new ClickEngine(() => { });
 
             engine.IntervalMs = 5000m;
+            Assert.Equal(5000m, engine.IntervalMs);
+
+            engine.IntervalMs = 9999999m;
             Assert.Equal(ClickTiming.MaxIntervalMs, engine.IntervalMs);
 
             engine.IntervalMs = 0m;
             Assert.Equal(ClickTiming.MinIntervalMs, engine.IntervalMs);
+        }
+
+        [Fact]
+        public void 长间隔下兜底检查发现热键松开后会及时停止()
+        {
+            int count = 0;
+            bool keepRunning = true;
+            var stopped = new ManualResetEventSlim(false);
+
+            var engine = new ClickEngine(
+                () => Interlocked.Increment(ref count),
+                () => Volatile.Read(ref keepRunning));
+
+            engine.StoppedBySafetyCheck += (s, e) => stopped.Set();
+
+            engine.IntervalMs = 5000m;
+            engine.Start();
+            WaitUntil(() => Volatile.Read(ref count) >= 1, 1000);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Volatile.Write(ref keepRunning, false);
+
+            Assert.True(stopped.Wait(500), "长间隔休眠期间也应在 50ms 兜底周期内及时停止");
+            sw.Stop();
+            Assert.True(sw.ElapsedMilliseconds < 500, $"兜底停止耗时 {sw.ElapsedMilliseconds}ms，过慢");
+            Assert.False(engine.IsRunning);
+
+            engine.StopAndJoin(1000);
+        }
+
+        [Fact]
+        public void 长间隔休眠中调小间隔会立即生效()
+        {
+            int count = 0;
+            var engine = new ClickEngine(() => Interlocked.Increment(ref count));
+
+            engine.IntervalMs = 5000m;
+            engine.Start();
+            WaitUntil(() => Volatile.Read(ref count) >= 1, 1000);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            engine.IntervalMs = 50m;
+            WaitUntil(() => Volatile.Read(ref count) >= 2, 1000);
+            sw.Stop();
+
+            engine.StopAndJoin(1000);
+
+            Assert.True(Volatile.Read(ref count) >= 2, "调小间隔后应当很快点出第二下");
+            Assert.True(sw.ElapsedMilliseconds < 500, $"调小间隔后第二下耗时 {sw.ElapsedMilliseconds}ms，说明休眠没有被唤醒");
         }
 
         [Fact]

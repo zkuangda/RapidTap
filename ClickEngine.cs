@@ -86,7 +86,23 @@ namespace RapidTap
         public decimal IntervalMs
         {
             get => ClickTiming.FromTenths(_intervalTenths);
-            set => _intervalTenths = ClickTiming.ToTenths(value);
+            set
+            {
+                int tenths = ClickTiming.ToTenths(value);
+                if (_intervalTenths == tenths)
+                {
+                    return;
+                }
+
+                _intervalTenths = tenths;
+                lock (_sync)
+                {
+                    if (_running)
+                    {
+                        Monitor.PulseAll(_sync);
+                    }
+                }
+            }
         }
 
         public void Start()
@@ -207,62 +223,76 @@ namespace RapidTap
 
                 // 兜底检查和点击都是外部注入的委托，绝不能持锁调用：
                 // 那会让 Stop 一直阻塞到这一下点完
-                if (_shouldKeepRunning != null)
+                if (CheckSafetyAndStopIfNeeded(epoch, safetyClock, ref lastSafetyCheckMs))
                 {
-                    double nowMs = safetyClock.Elapsed.TotalMilliseconds;
-                    if (nowMs - lastSafetyCheckMs >= SafetyCheckIntervalMs)
-                    {
-                        lastSafetyCheckMs = nowMs;
-                        if (!_shouldKeepRunning())
-                        {
-                            bool stopped = false;
-                            lock (_sync)
-                            {
-                                if (_running && _epoch == epoch)
-                                {
-                                    _running = false;
-                                    _epoch++;
-                                    Monitor.PulseAll(_sync);
-                                    stopped = true;
-                                }
-                            }
-
-                            if (stopped)
-                            {
-                                StoppedBySafetyCheck?.Invoke(this, EventArgs.Empty);
-                            }
-
-                            continue;
-                        }
-                    }
+                    continue;
                 }
 
                 _click();
                 Interlocked.Increment(ref _clickCount);
 
-                Delay(ClickTiming.FromTenths(_intervalTenths), epoch);
+                Delay(epoch, safetyClock, ref lastSafetyCheckMs);
             }
+        }
+
+        private bool CheckSafetyAndStopIfNeeded(int epoch, Stopwatch safetyClock, ref double lastSafetyCheckMs)
+        {
+            if (_shouldKeepRunning == null)
+            {
+                return false;
+            }
+
+            double nowMs = safetyClock.Elapsed.TotalMilliseconds;
+            if (nowMs - lastSafetyCheckMs < SafetyCheckIntervalMs)
+            {
+                return false;
+            }
+
+            lastSafetyCheckMs = nowMs;
+            if (_shouldKeepRunning())
+            {
+                return false;
+            }
+
+            bool stopped = false;
+            lock (_sync)
+            {
+                if (_running && _epoch == epoch)
+                {
+                    _running = false;
+                    _epoch++;
+                    Monitor.PulseAll(_sync);
+                    stopped = true;
+                }
+            }
+
+            if (stopped)
+            {
+                StoppedBySafetyCheck?.Invoke(this, EventArgs.Empty);
+            }
+
+            return true;
         }
 
         /// <summary>
         /// 两段式延时：
-        /// - 间隔 &gt;= 2ms 时在条件变量上等待，既让出 CPU，又能在状态一变就醒来；
+        /// - 间隔 &gt;= 2ms 时在条件变量上等待，既让出 CPU，又能在状态一变、间隔调小或到兜底检查时刻时醒来；
         /// - 间隔 &lt; 2ms 时任何基于内核对象的等待其调度粒度都不够（即使开了 timeBeginPeriod(1)
         ///   也只到 ~1ms），改用 Stopwatch + SpinWait 忙等，靠高精度计时器自旋到点，
         ///   牺牲少量 CPU 换精度；这么短的间隔也不需要可中断，反正马上就轮到下一次检查。
         /// </summary>
-        private void Delay(decimal milliseconds, int epoch)
+        private void Delay(int epoch, Stopwatch safetyClock, ref double lastSafetyCheckMs)
         {
-            double total = (double)milliseconds;
-            if (total <= 0)
+            double initialTotal = (double)ClickTiming.FromTenths(_intervalTenths);
+            if (initialTotal <= 0)
             {
                 return;
             }
 
-            if (ClickTiming.UsesSpinWait(total))
+            if (ClickTiming.UsesSpinWait(initialTotal))
             {
                 var spin = Stopwatch.StartNew();
-                double targetTicks = total / 1000.0 * Stopwatch.Frequency;
+                double targetTicks = initialTotal / 1000.0 * Stopwatch.Frequency;
                 while (spin.ElapsedTicks < targetTicks)
                 {
                     Thread.SpinWait(20);
@@ -273,9 +303,11 @@ namespace RapidTap
 
             var clock = Stopwatch.StartNew();
 
-            lock (_sync)
+            while (true)
             {
-                while (true)
+                bool needSafetyCheck = false;
+
+                lock (_sync)
                 {
                     // 条件写在循环里判断：Stop 之后紧接着 Start 也不会丢掉这次唤醒，
                     // 因为判断的是状态本身而不是"有没有收到过信号"
@@ -284,13 +316,36 @@ namespace RapidTap
                         return;
                     }
 
+                    double total = (double)ClickTiming.FromTenths(_intervalTenths);
                     double remaining = total - clock.Elapsed.TotalMilliseconds;
                     if (remaining <= 0.5)
                     {
                         return;
                     }
 
-                    Monitor.Wait(_sync, (int)Math.Ceiling(remaining));
+                    double waitMs = remaining;
+                    if (_shouldKeepRunning != null)
+                    {
+                        double untilSafety = SafetyCheckIntervalMs - (safetyClock.Elapsed.TotalMilliseconds - lastSafetyCheckMs);
+                        if (untilSafety <= 0)
+                        {
+                            needSafetyCheck = true;
+                        }
+                        else
+                        {
+                            waitMs = Math.Min(waitMs, untilSafety);
+                        }
+                    }
+
+                    if (!needSafetyCheck)
+                    {
+                        Monitor.Wait(_sync, Math.Max(1, (int)Math.Ceiling(waitMs)));
+                    }
+                }
+
+                if (needSafetyCheck && CheckSafetyAndStopIfNeeded(epoch, safetyClock, ref lastSafetyCheckMs))
+                {
+                    return;
                 }
             }
         }

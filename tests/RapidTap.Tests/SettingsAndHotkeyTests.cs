@@ -162,9 +162,19 @@ namespace RapidTap.Tests
         public void 超范围的间隔会被夹回合法区间()
         {
             Assert.Equal(ClickTiming.MaxIntervalMs,
-                AppSettings.FromLines(new[] { "interval=99999" }).IntervalMs);
+                AppSettings.FromLines(new[] { "interval=99999999" }).IntervalMs);
             Assert.Equal(ClickTiming.MinIntervalMs,
                 AppSettings.FromLines(new[] { "interval=0" }).IntervalMs);
+        }
+
+        [Theory]
+        [InlineData(5000)]
+        [InlineData(3600000)]
+        public void 多秒间隔保存再读取可以往返(int intervalMs)
+        {
+            var original = new AppSettings { IntervalMs = intervalMs };
+            AppSettings restored = AppSettings.FromLines(original.ToLines().ToList());
+            Assert.Equal((decimal)intervalMs, restored.IntervalMs);
         }
 
         [Fact]
